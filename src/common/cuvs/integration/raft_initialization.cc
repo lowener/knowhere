@@ -18,11 +18,54 @@
 
 #include <cuda_runtime_api.h>
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <map>
+#include <mutex>
 #include <raft/core/device_resources_manager.hpp>
 #include <raft/core/device_setter.hpp>
 #include <raft/core/resource/device_memory_resource.hpp>
+#include <rmm/cuda_device.hpp>
+#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/per_device_resource.hpp>
+#include <rmm/mr/pool_memory_resource.hpp>
+#include <rmm/mr/statistics_resource_adaptor.hpp>
 namespace cuvs_knowhere {
+
+namespace {
+
+// Copies share the state of the resource they were copied from.
+struct device_mem_pool {
+    rmm::mr::pool_memory_resource pool;
+    rmm::mr::statistics_resource_adaptor statistics;
+    std::optional<std::size_t> max_pool_size;
+};
+
+std::mutex mem_pools_mutex;
+std::map<int, device_mem_pool> mem_pools;
+
+// Must be called with device_id as the current device.
+void
+create_mem_pool(int device_id, raft_configuration const& config) {
+    auto const cuda_device_id = rmm::cuda_device_id{device_id};
+    auto upstream = rmm::mr::get_per_device_resource_ref(cuda_device_id);
+    if (cuda::mr::resource_cast<rmm::mr::cuda_memory_resource>(&upstream) == nullptr) {
+        RAFT_LOG_WARN("A memory resource has already been set for device %d and will not be overwritten", device_id);
+        return;
+    }
+    auto const init_size =
+        config.init_mem_pool_size_mb ? *(config.init_mem_pool_size_mb) << 20 : rmm::percent_of_free_device_memory(50);
+    auto const max_size =
+        config.max_mem_pool_size_mb ? std::optional{*(config.max_mem_pool_size_mb) << 20} : std::nullopt;
+    auto pool = rmm::mr::pool_memory_resource{upstream, init_size, max_size};
+    auto statistics = rmm::mr::statistics_resource_adaptor{pool};
+    rmm::mr::set_per_device_resource(cuda_device_id, statistics);
+    auto lock = std::lock_guard{mem_pools_mutex};
+    mem_pools.insert_or_assign(device_id, device_mem_pool{pool, statistics, max_size});
+}
+
+}  // namespace
 
 void
 initialize_raft(raft_configuration const& config) {
@@ -34,16 +77,6 @@ initialize_raft(raft_configuration const& config) {
                                                                         *(config.stream_pool_size));
         } else {
             raft::device_resources_manager::set_stream_pools_per_device(config.stream_pools_per_device);
-        }
-        if (config.init_mem_pool_size_mb) {
-            raft::device_resources_manager::set_init_mem_pool_size(*(config.init_mem_pool_size_mb) << 20);
-        }
-        if (config.max_mem_pool_size_mb) {
-            if (*config.max_mem_pool_size_mb > 0) {
-                raft::device_resources_manager::set_max_mem_pool_size(*(config.max_mem_pool_size_mb) << 20);
-            }
-        } else {
-            raft::device_resources_manager::set_max_mem_pool_size(std::nullopt);
         }
         if (config.max_workspace_size_mb) {
             raft::device_resources_manager::set_workspace_allocation_limit(*(config.max_workspace_size_mb) << 20);
@@ -72,8 +105,25 @@ initialize_raft(raft_configuration const& config) {
                 raft::device_resources_manager::set_workspace_memory_resource(
                     raft::resource::workspace_resource_factory::default_pool_resource(workspace_size), device_id);
             }
+            // Created after the workspace pool so that the workspace keeps allocating from the device directly.
+            // A max_mem_pool_size_mb of 0 means no pool.
+            if (!config.max_mem_pool_size_mb || *config.max_mem_pool_size_mb > 0) {
+                create_mem_pool(device_id, config);
+            }
         }
     });
+}
+
+std::optional<mem_pool_info>
+get_mem_pool_info(int device_id) {
+    auto lock = std::lock_guard{mem_pools_mutex};
+    auto const it = mem_pools.find(device_id);
+    if (it == mem_pools.end()) {
+        return std::nullopt;
+    }
+    auto const& mem_pool = it->second;
+    auto const allocated_bytes = std::max<std::int64_t>(mem_pool.statistics.get_bytes_counter().value, 0);
+    return mem_pool_info{mem_pool.pool.pool_size(), static_cast<std::size_t>(allocated_bytes), mem_pool.max_pool_size};
 }
 
 }  // namespace cuvs_knowhere

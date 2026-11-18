@@ -331,7 +331,7 @@ int generate_pq_pivots(const float *passed_train_data, size_t num_train,
     if (num_train < num_centers) {
       LOG_KNOWHERE_INFO_ << "num_centers(" << num_centers << ") > num_train(" << num_train << "), switching to CPU";
     } else {
-      raft::resources res;
+      auto const& res = raft::device_resources_manager::get_device_resources();
       LOG_KNOWHERE_INFO_ << "Running pq with " << num_centers << " clusters, pq "<< num_pq_chunks<< " ...using GPU!";
       for (size_t i = 0; i < num_pq_chunks; i++) {
         size_t cur_chunk_size = chunk_offsets[i + 1] - chunk_offsets[i];
@@ -617,7 +617,7 @@ int generate_pq_data_from_pivots(const std::string data_file,
         bool predicted_with_gpu=false;
 #if defined(KNOWHERE_WITH_CUVS)
         if (is_gpu_available()) {
-            raft::resources res;
+            auto const& res = raft::device_resources_manager::get_device_resources();
             predict_gpu(res, cur_data.get(), cur_blk_size, chunk_size,
                          cur_pivot_data.get(), num_centers,
                          reinterpret_cast<int*>(closest_center.get()));
@@ -711,7 +711,7 @@ int estimate_cluster_sizes(float *test_data_float, size_t num_test,
 #ifdef KNOWHERE_WITH_CUVS
 	    // GPU path
         if(is_gpu_available()) {
-		  raft::resources res;
+		  auto const& res = raft::device_resources_manager::get_device_resources();
 		  if(block %1000 == 0) {
 			  LOG_KNOWHERE_INFO_ << "Running brute force for " << cur_blk_size << " vectors...using GPU!";
 		  }
@@ -828,7 +828,7 @@ int shard_data_into_clusters(const std::string data_file, float *pivots,
 #ifdef KNOWHERE_WITH_CUVS
     // GPU path
     if(is_gpu_available()) {
-      raft::resources res;
+      auto const& res = raft::device_resources_manager::get_device_resources();
       if(block %1000 == 0) {
         LOG_KNOWHERE_INFO_ << "Running brute force for " << cur_blk_size << " vectors...using GPU!";
       }
@@ -941,7 +941,7 @@ int shard_data_into_clusters_only_ids(const std::string data_file,
 #ifdef KNOWHERE_WITH_CUVS
 		// GPU path
 		if(is_gpu_available()) {
-		  raft::resources res;
+		  auto const& res = raft::device_resources_manager::get_device_resources();
 		  if(block %1000 == 0) {
 			  LOG_KNOWHERE_INFO_ << "Running brute force for " << cur_blk_size << " vectors...using GPU!";
 		  }
@@ -1090,7 +1090,7 @@ int partition(const std::string data_file, const float sampling_rate,
     if (num_train < num_parts) {
       LOG_KNOWHERE_INFO_ << "num_centers(" << num_parts << ") > num_train(" << num_train << "), switching to CPU";
     } else {
-      raft::resources res;
+      auto const& res = raft::device_resources_manager::get_device_resources();
       LOG_KNOWHERE_INFO_ << "Running k-means with " << num_parts << " clusters...using GPU!";
       kmeans_gpu(res,train_data_float.get(), num_train, train_dim,
               num_parts, max_k_means_reps, pivot_data.get());
@@ -1125,21 +1125,41 @@ int partition_with_ram_budget(const std::string data_file,
                               const std::string prefix_path, size_t k_base, bool use_gpu/*=false*/) {
   size_t train_dim;
   size_t num_train;
-  std::unique_ptr<float[]> train_data_float = nullptr;
-  size_t max_k_means_reps = 10;
-
-  int  num_parts = 3;
-  bool fit_in_ram = false;
-
-  gen_random_slice<T>(data_file, sampling_rate, train_data_float, num_train,
-                      train_dim);
-
   size_t test_dim;
   size_t num_test;
+  std::unique_ptr<float[]> train_data_float = nullptr;
   std::unique_ptr<float[]> test_data_float = nullptr;
-  gen_random_slice<T>(data_file, sampling_rate, test_data_float, num_test,
-                      test_dim);
-  
+  float* train_data_float_ptr = nullptr;
+  float* test_data_float_ptr = nullptr;
+  size_t max_k_means_reps = 10;
+
+  size_t num_parts = 3;
+  bool   fit_in_ram = false;
+  bool   sampled_to_pinned = false;
+
+#ifdef KNOWHERE_WITH_CUVS
+  std::unique_ptr<raft::pinned_matrix<float, int64_t>> train_data_pinned;
+  std::unique_ptr<raft::pinned_matrix<float, int64_t>> test_data_pinned;
+  if (is_gpu_available()) {
+    gen_random_slice_gpu<T>(data_file, sampling_rate, train_data_pinned, num_train,
+                            train_dim);
+    gen_random_slice_gpu<T>(data_file, sampling_rate, test_data_pinned, num_test,
+                            test_dim);
+    train_data_float_ptr = train_data_pinned->data_handle();
+    test_data_float_ptr = test_data_pinned->data_handle();
+    sampled_to_pinned = true;
+  }
+#endif
+  if (!sampled_to_pinned) {
+    gen_random_slice<T>(data_file, sampling_rate, train_data_float, num_train,
+                        train_dim);
+    gen_random_slice<T>(data_file, sampling_rate, test_data_float, num_test,
+                        test_dim);
+
+    train_data_float_ptr = train_data_float.get();
+    test_data_float_ptr = test_data_float.get();
+  }
+
   std::unique_ptr<float[]> pivot_data = nullptr;
   std::string cur_file = std::string(prefix_path);
   std::string output_file;
@@ -1165,19 +1185,19 @@ int partition_with_ram_budget(const std::string data_file,
       if (num_train < num_parts) {
         LOG_KNOWHERE_INFO_ << "num_centers(" << num_parts << ") > num_train(" << num_train << "), switching to CPU";
       } else {
-        raft::resources res;
+        auto const& res = raft::device_resources_manager::get_device_resources();
         LOG_KNOWHERE_INFO_ << "Running k-means with " << num_parts << " clusters " << num_train << " " << train_dim << " ...using GPU!";
-        kmeans_gpu(res,train_data_float.get(), num_train, train_dim,
+        kmeans_gpu(res,train_data_float_ptr, num_train, train_dim,
                 num_parts, max_k_means_reps, pivot_data.get(), true);
         used_gpu = true;
       }
     }
 #endif
     if(!used_gpu) {
-      kmeans::kmeanspp_selecting_pivots(train_data_float.get(), num_train, train_dim,
+      kmeans::kmeanspp_selecting_pivots(train_data_float_ptr, num_train, train_dim,
                                         pivot_data.get(), num_parts);
 
-      kmeans::run_lloyds(train_data_float.get(), num_train, train_dim, pivot_data.get(),
+      kmeans::run_lloyds(train_data_float_ptr, num_train, train_dim, pivot_data.get(),
                          num_parts, max_k_means_reps, NULL, NULL);
     }
 
@@ -1185,7 +1205,7 @@ int partition_with_ram_budget(const std::string data_file,
     // closest clusters.
 
     std::vector<size_t> cluster_sizes;
-    estimate_cluster_sizes(test_data_float.get(), num_test, pivot_data.get(), num_parts,
+    estimate_cluster_sizes(test_data_float_ptr, num_test, pivot_data.get(), num_parts,
                            train_dim, k_base, cluster_sizes);
 
     for (auto &p : cluster_sizes) {
@@ -1239,6 +1259,7 @@ int partition_calc_kmeans(const std::string &data_file, const std::string &outpu
 
     // Allocate centroids
     std::vector<float> centroids(k * train_dim);
+    std::vector<uint32_t> medoids(k);
     // Perform k-means clustering
     bool used_gpu = false;
 #ifdef KNOWHERE_WITH_CUVS
@@ -1248,10 +1269,14 @@ int partition_calc_kmeans(const std::string &data_file, const std::string &outpu
       if (num_train < k) {
         LOG_KNOWHERE_INFO_ << "num_centers(" << k << ") > num_train(" << num_train << "), switching to CPU";
       } else {
-        raft::resources res;
+        auto const& res = raft::device_resources_manager::get_device_resources();
         LOG_KNOWHERE_INFO_ << "Running k-means with " << k << " clusters...using GPU!";
-        kmeans_gpu(res,train_data_float.get(), num_train, train_dim,
-                k, kNumOfIterations, centroids.data());
+        kmeans_medoids_gpu(res,train_data_float.get(), num_train, train_dim,
+                k, kNumOfIterations, centroids.data(), false, medoids.data());
+        // kmeans_medoids_gpu returns positions in the sample, map them back to dataset ids
+        for (size_t i = 0; i < k; i++) {
+          medoids[i] = sampled_ids[medoids[i]];
+        }
         used_gpu = true;
       }
     }
@@ -1261,23 +1286,21 @@ int partition_calc_kmeans(const std::string &data_file, const std::string &outpu
       kmeans::kmeanspp_selecting_pivots(train_data_float.get(), num_train, train_dim, centroids.data(), k);
       LOG_KNOWHERE_INFO_ << "Running LLoyds " << k << " clusters...";
       kmeans::run_lloyds(train_data_float.get(), num_train, train_dim, centroids.data(), k, kNumOfIterations, nullptr, nullptr);
-    }
-
-    std::vector<uint32_t> medoids(k);
-    // Parallel computation of medoids
-#pragma omp parallel for schedule(dynamic)
-    for (size_t i = 0; i < k; i++) {
-        float min_dist = std::numeric_limits<float>::max();
-        uint32_t best_idx = 0;
-        float *centroid = centroids.data() + i * train_dim;
-        for (uint32_t j = 0; j < num_train; j++) {
-            float dist = math_utils::calc_distance(train_data_float.get() + (j * train_dim), centroid, train_dim);
-            if (dist < min_dist) {
-                min_dist = dist;
-                best_idx = j;
-            }
-        }
-        medoids[i] = sampled_ids[best_idx];
+      // Parallel computation of medoids
+      #pragma omp parallel for schedule(dynamic)
+      for (size_t i = 0; i < k; i++) {
+          float min_dist = std::numeric_limits<float>::max();
+          uint32_t best_idx = 0;
+          float *centroid = centroids.data() + i * train_dim;
+          for (uint32_t j = 0; j < num_train; j++) {
+              float dist = math_utils::calc_distance(train_data_float.get() + (j * train_dim), centroid, train_dim);
+              if (dist < min_dist) {
+                  min_dist = dist;
+                  best_idx = j;
+              }
+          }
+          medoids[i] = sampled_ids[best_idx];
+      }
     }
     diskann::save_bin<uint32_t>(output_file.c_str(), medoids.data(), k, 1);
     float* temp_float = train_data_float.release();

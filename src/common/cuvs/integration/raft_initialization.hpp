@@ -14,6 +14,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#pragma once
+
 #include <cstddef>
 #include <optional>
 namespace cuvs_knowhere {
@@ -28,4 +30,16 @@ struct raft_configuration {
 
 void
 initialize_raft(raft_configuration const& config);
+
+struct mem_pool_info {
+    // Bytes the pool holds from the device, allocated or not.
+    std::size_t pool_size;
+    // Bytes currently allocated from the pool.
+    std::size_t allocated_bytes;
+    std::optional<std::size_t> max_pool_size;
+};
+
+// Usage of the device memory pool created by initialize_raft, or nullopt if that device has none.
+std::optional<mem_pool_info>
+get_mem_pool_info(int device_id);
 }  // namespace cuvs_knowhere

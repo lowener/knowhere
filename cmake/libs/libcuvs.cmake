@@ -14,11 +14,20 @@
 # the License.
 
 add_definitions(-DKNOWHERE_WITH_CUVS)
+
+# cuVS builds its sources with -Wall -Werror (see cuVS ConfigureCUDA.cmake).
+# GCC 12 emits a false-positive -Wrestrict on std::string concatenation in some
+# RAPIDS sources (e.g. cuVS' nvjitlink_checker.cpp), and -Wpessimizing-move on
+# cuVS' CAGRA ACE build (cagra_build.cuh), which break the build. Demote them
+# from errors to warnings for the whole GPU build.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  string(APPEND CMAKE_CXX_FLAGS " -Wno-error=restrict -Wno-error=pessimizing-move")
+  string(APPEND CMAKE_CUDA_FLAGS " -Xcompiler=-Wno-error=restrict,-Wno-error=pessimizing-move")
+endif()
+
 set(CUVS_VERSION "${RAPIDS_VERSION}")
 set(CUVS_FORK "rapidsai")
-# Note: cuVS 26.02 officially supports CUDA 12.9+. Building with CUDA 12.2
-# is untested upstream and may break with future cuVS patches.
-set(CUVS_PINNED_TAG "v26.02.00")
+set(CUVS_PINNED_TAG "v${RAPIDS_VERSION}.00")
 
 rapids_find_package(CUDAToolkit REQUIRED BUILD_EXPORT_SET knowhere-exports
                     INSTALL_EXPORT_SET knowhere-exports)

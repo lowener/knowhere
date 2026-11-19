@@ -2943,7 +2943,8 @@ TEST_CASE("PQ navigation build preserves encoding and cache accounting", "[diska
                 for (size_t i = 0; i < sample_count; ++i) mean += sample[i * sample_dim + d];
                 mean /= sample_count;
             }
-            REQUIRE(centroid[d] == mean);
+            // The GPU computes the mean with a parallel reduction, so it can differ from this serial sum by a few ulp.
+            REQUIRE(centroid[d] == Catch::Approx(mean).epsilon(1e-5));
         }
         REQUIRE(navigation.BuildCacheMemorySize(prefix).value() ==
                 fs::file_size(pivots) + fs::file_size(diskann::get_pq_compressed_filename(prefix)));

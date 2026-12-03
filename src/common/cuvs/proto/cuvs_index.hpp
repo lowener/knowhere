@@ -331,7 +331,8 @@ struct cuvs_index {
         } else if constexpr (vector_index_kind == cuvs_index_kind::cagra) {
             auto dataset_owner = dataset_owner_type{};
             auto dataset = make_cagra_dataset<T>(res, data, dataset_owner);
-            index.get_vector_index().update_device_dataset_same_layout(res, dataset);
+            auto& vector_index = index.get_vector_index();
+            vector_index = cuvs::neighbors::cagra::update_dataset(res, std::move(vector_index), dataset);
             index.dataset_owner_ = std::move(dataset_owner);
         } else {
             RAFT_FAIL("update_dataset is not supported for this index type");

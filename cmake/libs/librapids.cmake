@@ -13,7 +13,7 @@
 # License for the specific language governing permissions and limitations under
 # the License.
 
-set(RAPIDS_VERSION 26.08)
+set(RAPIDS_VERSION 26.10)
 set(rapids-cmake-version ${RAPIDS_VERSION})
 # Without an explicit tag/branch RAPIDS.cmake fetches rapids-cmake from `main`,
 # whose pinned dependencies do not match RAPIDS_VERSION.

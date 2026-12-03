@@ -25,6 +25,12 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   string(APPEND CMAKE_CUDA_FLAGS " -Xcompiler=-Wno-error=restrict,-Wno-error=pessimizing-move")
 endif()
 
+find_package(zstd REQUIRED)
+if(NOT TARGET zstd)
+  add_library(zstd INTERFACE IMPORTED GLOBAL)
+  target_link_libraries(zstd INTERFACE zstd::libzstd_static)
+endif()
+
 set(CUVS_VERSION "${RAPIDS_VERSION}")
 set(CUVS_FORK "rapidsai")
 set(CUVS_PINNED_TAG "v${RAPIDS_VERSION}.00")
@@ -82,3 +88,9 @@ find_and_configure_cuvs(
   ${CUVS_PINNED_TAG}
   BUILD_MG_ALGOS
   OFF) # TODO: Implement MG algos
+
+# KvikIO's NVTX macros rely on GNU `, ##__VA_ARGS__` comma elision, which the
+# Conan toolchain's strict -std=c++20 (CMAKE_CXX_EXTENSIONS OFF) disables.
+if(TARGET kvikio)
+  set_target_properties(kvikio PROPERTIES CXX_EXTENSIONS ON)
+endif()

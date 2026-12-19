@@ -35,6 +35,7 @@
 * Lines: 106 - 129
 */
 #include <cuvs/cluster/kmeans.hpp>
+#include <cuvs/neighbors/gpipnn.hpp>
 #include <cuvs/neighbors/vamana.hpp>
 #include "diskann/diskann_gpu.h"
 #include "knowhere/log.h"
@@ -91,12 +92,76 @@ raft::device_matrix<T, idxT> read_bin_dataset(
 	return dataset;
 }
 
+// Builds the graph with GPiPNN and writes it in the in-memory DiskANN layout that cuVS Vamana serializes, so
+// that Index::load_graph reads it unchanged.
+template<typename T>
+void gpipnn_build_and_write(raft::device_resources const &dev_resources,
+		raft::device_matrix_view<const T, int64_t> dataset,
+		const std::string& out_fname, int degree) {
+	namespace gpipnn = cuvs::neighbors::experimental::gpipnn;
+
+	gpipnn::index_params index_params;
+	index_params.metric = cuvs::distance::DistanceType::L2Expanded;
+	index_params.graph_degree = degree;
+	index_params.max_candidates = std::min<uint32_t>(2 * degree, gpipnn::kMaxCandidates);
+
+	const int64_t n_rows = dataset.extent(0);
+	LOG_KNOWHERE_INFO_ << "Building GPiPNN graph (search graph), degree " << degree << ", max_candidates "
+			<< index_params.max_candidates;
+
+	auto start = std::chrono::system_clock::now();
+	auto d_graph = raft::make_device_matrix<uint32_t, int64_t>(dev_resources, n_rows, degree);
+	gpipnn::build_graph(dev_resources, index_params, dataset, d_graph.view());
+	auto h_graph = raft::make_host_matrix<uint32_t, int64_t>(n_rows, degree);
+	raft::copy(h_graph.data_handle(), d_graph.data_handle(), n_rows * degree,
+			raft::resource::get_cuda_stream(dev_resources));
+	raft::resource::sync_stream(dev_resources);
+	std::chrono::duration<double> elapsed_seconds = std::chrono::system_clock::now() - start;
+	LOG_KNOWHERE_INFO_ << "GPiPNN graph size [" << n_rows << ", " << degree << "], time to build: "
+			<< elapsed_seconds.count() << "s";
+
+	// Same start node choice as cuVS Vamana.
+	const uint32_t medoid = static_cast<uint32_t>(rand() % n_rows);
+	std::vector<uint32_t> node_edges(n_rows);
+	uint32_t max_degree = 0;
+	uint64_t index_size = 24;
+	for (int64_t i = 0; i < n_rows; i++) {
+		uint32_t k = 0;
+		while (k < static_cast<uint32_t>(degree) && h_graph(i, k) < static_cast<uint32_t>(n_rows)) {
+			k++;
+		}
+		node_edges[i] = k;
+		max_degree = std::max(max_degree, k);
+		index_size += sizeof(uint32_t) * (k + 1);
+	}
+
+	std::ofstream out(out_fname, std::ios::binary);
+	const uint64_t num_frozen_points = 0;
+	out.write(reinterpret_cast<const char*>(&index_size), sizeof(uint64_t));
+	out.write(reinterpret_cast<const char*>(&max_degree), sizeof(uint32_t));
+	out.write(reinterpret_cast<const char*>(&medoid), sizeof(uint32_t));
+	out.write(reinterpret_cast<const char*>(&num_frozen_points), sizeof(uint64_t));
+	for (int64_t i = 0; i < n_rows; i++) {
+		out.write(reinterpret_cast<const char*>(&node_edges[i]), sizeof(uint32_t));
+		out.write(reinterpret_cast<const char*>(&h_graph(i, 0)), node_edges[i] * sizeof(uint32_t));
+	}
+	out.close();
+	if (!out) {
+		throw std::runtime_error("Failed to write GPiPNN graph to " + out_fname);
+	}
+}
+
 template<typename T>
 void vamana_build_and_write(raft::device_resources const &dev_resources,
 		raft::device_matrix_view<const T, int64_t> dataset,
 		std::string out_fname, int degree, int visited_size, float max_fraction,
 		int iters) {
 	using namespace cuvs::neighbors;
+
+	if (experimental::gpipnn::is_supported() && dataset.extent(1) % 2 == 0) {
+		gpipnn_build_and_write<T>(dev_resources, dataset, out_fname, degree);
+		return;
+	}
 
 	// use default index parameters
 	vamana::index_params index_params;
